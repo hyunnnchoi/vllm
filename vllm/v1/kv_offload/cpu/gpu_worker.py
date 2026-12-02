@@ -1042,6 +1042,7 @@ class SingleDirectionOffloadingHandler:
         self._stage_hp = False
         # 243: "g" flag on ctrlstage = stores by gather-then-DMA (_staged_store); the store handler's own buffers
         self._stage_gather = False
+        self._store_skip = False      # 243: "nostore" / ctrlstage "z" (see _mode)
         self._gather_stream = None
         self._gather_warm: tuple | None = None
         self._sq = _StageQueue()
@@ -1465,8 +1466,10 @@ class SingleDirectionOffloadingHandler:
         if self.gpu_to_cpu:
             # 243: stores stay stock except under "ctrlstage:...:g", where a store whose CPU rows hold each block's
             # pages contiguously goes as gather-then-DMA (_staged_store); one that cannot counts as stage_fallback
-            store_gather = (op_idx > 0 and not layerwise and not _COALESCE and HAS_TRITON and self._pace_file is not None
-                            and self._mode()[0] == "stage" and self._stage_gather and self._stage_blocks > 0)
+            smode = self._mode()[0] if self._pace_file is not None else "stock"
+            store_skip = op_idx > 0 and self._store_skip
+            store_gather = (op_idx > 0 and not store_skip and not layerwise and not _COALESCE and HAS_TRITON
+                            and smode == "stage" and self._stage_gather and self._stage_blocks > 0)
             gplan = (_pitched_plan(all_src[:op_idx], all_dst[:op_idx], all_sizes[:op_idx], num_src_blocks)
                      if store_gather else None)
             if store_gather and not (gplan is not None and gplan[3] == gplan[1] and gplan[1] % 8 == 0):
@@ -1474,7 +1477,7 @@ class SingleDirectionOffloadingHandler:
                 self._sq_fallback += 1
             mode, val = "stock", 0
         else:
-            store_gather, gplan = False, None
+            store_skip, store_gather, gplan = False, False, None
             mode, val = self._mode()
         if not self.gpu_to_cpu and job_id in FREE_LOAD_JOBS:
             FREE_LOAD_JOBS.discard(job_id)
@@ -1639,7 +1642,9 @@ class SingleDirectionOffloadingHandler:
                     and fn is self._swap_blocks_batch
                     else None
                 )
-                if store_gather:
+                if store_skip:
+                    pitched_path = "nostore"   # 243: no copy; the end event recorded below marks the store done
+                elif store_gather:
                     row = gplan[0] * gplan[1]
                     dev = self.src_tensors[0].device
                     if self._stage_buf is None or self._stage_buf.numel() < 2 * self._stage_blocks * row:
@@ -1902,6 +1907,10 @@ class SingleDirectionOffloadingHandler:
         raw = getattr(self, "_pace_raw", str(self._pace_bytes))
         raw, _, xs = raw.partition("@x")
         self._stage_gather = False   # 243: set by the ctrlstage "g" flag below
+        # 243: "nostore" (stock loads, no SM control path) or the ctrlstage "z" flag: stores copy nothing and are
+        # reported done at once (paired no-store control of the store experiment; the CPU tier then holds garbage
+        # for those blocks, so a run that uses it must never restore them)
+        self._store_skip = raw == "nostore"
         self._split = int(xs) if xs.isdigit() and int(xs) > 1 else 1
         self._auto_on = raw.startswith("ctrlauto")
         try:
@@ -1938,6 +1947,7 @@ class SingleDirectionOffloadingHandler:
                 self._stage_srpt = "s" in flags
                 self._stage_hp = "h" in flags
                 self._stage_gather = "g" in flags
+                self._store_skip = "z" in flags
                 if self._stage_srpt and not self.gpu_to_cpu:
                     self._start_bg()
                 self._stage_blocks = parts[0]
@@ -2331,7 +2341,7 @@ class SingleDirectionOffloadingHandler:
                 _nvtx.mark(f"restore_complete_report J={transfer.job_id} B={_nvtx.cur_bid()} issue_B={transfer.bid}")
             if self._verify_n and not self.gpu_to_cpu:
                 self._verify_last = _verify_load(transfer, self._verify_n)
-            elif self._verify_n and self.gpu_to_cpu:
+            elif self._verify_n and self.gpu_to_cpu and transfer.path != "nostore":
                 self._verify_last = _verify_store(transfer, self._verify_n)   # 243: stock and gathered stores
             ipc_times = None
             if transfer.path == "ipc":
