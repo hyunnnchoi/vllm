@@ -523,6 +523,117 @@ def _stage_warmup(device, P: int, W: int, J: int) -> None:
     _stage_scatter_kernel[(P,)](buf, buf, 0, 48, 8840, 0, 8192, J=J, WORDS=1024, num_warps=W)
 
 
+# aris experiment 243 (flag "g" on "ctrlstage:<B>:<P>[:<W>:<J>]", e.g. "ctrlstage:128:132:g"): a GPU->CPU store as the
+# mirror of the staged load. A Triton kernel with P programs gathers the L per-layer pages of each block from the default
+# GPU layout into one contiguous row of a GPU staging buffer (two halves of B rows), then the DMA engine copies one row
+# per block (rows of consecutive CPU blocks merged) to the CPU row of that block. So a store submits about 1/L of the
+# page copies of a stock store. Gather (one stream per handler) and DMA (transfer stream) are chained with events at
+# submit time, the halves alternating. Only stores whose CPU rows hold the L pages of a block contiguously are staged.
+if HAS_TRITON:
+
+    @triton.jit(do_not_specialize=["n_jobs", "n_blocks", "b0"])
+    def _stage_gather_kernel(stage, src_tab, n_jobs, n_layers, n_blocks, b0, page_words,
+                             J: tl.constexpr, WORDS: tl.constexpr):
+        pid = tl.program_id(0)
+        nprog = tl.num_programs(0)
+        rows = tl.arange(0, J)
+        cols = tl.arange(0, WORDS)
+        base = pid * J
+        while base < n_jobs:
+            jobs = base + rows
+            jm = jobs < n_jobs
+            blk = jobs // n_layers
+            lay = jobs - blk * n_layers
+            dst = stage + jobs.to(tl.int64) * page_words
+            src = tl.load(src_tab + (lay * n_blocks + b0 + blk), mask=jm, other=0).to(tl.pointer_type(tl.int64))
+            for start in range(0, page_words, WORDS):
+                idx = start + cols
+                m = jm[:, None] & (idx[None, :] < page_words)
+                d = tl.load(src[:, None] + idx[None, :], mask=m, other=0)
+                tl.store(dst[:, None] + idx[None, :], d, mask=m)
+            base += nprog * J
+
+
+def _gather_warmup(device, P: int, W: int, J: int) -> None:
+    """Compile the gather kernel once (n_jobs = 0 launches no work)."""
+    if not HAS_TRITON:
+        return
+    buf = torch.zeros(8, dtype=torch.int64, device=device)
+    _stage_gather_kernel[(P,)](buf, buf, 0, 48, 8840, 0, 8192, J=J, WORDS=1024, num_warps=W)
+
+
+def _staged_store(src_t: torch.Tensor, dst_np: np.ndarray, op_idx: int, n_blocks: int, plan, stream, gather_stream,
+                  end_event, stage_buf: torch.Tensor, stage_blocks: int, P: int, W: int, J: int, keep: list):
+    """Enqueue a staged store (see above) on the current stream (= stream, the transfer stream, which has already
+    waited for the compute stream). src_t / dst_np hold the store's layer-major copy list (GPU page addresses / CPU
+    addresses; the first n_blocks entries of dst_np are the CPU row bases). end_event is recorded on stream after the
+    last DMA. Returns (halves, DMA copies). Device tensors and host arrays are appended to keep."""
+    n_layers, page, _, _ = plan
+    row = n_layers * page
+    half = stage_blocks * row
+    base = stage_buf.data_ptr()
+    stage64 = stage_buf.view(torch.int64)
+    src_tab = torch.empty(op_idx, dtype=torch.int64, device=stage_buf.device)
+    _tab_src = src_t[:op_idx].view(torch.int64)
+    if not _ctrl_uva.table_upload(src_tab, _tab_src):
+        src_tab.copy_(_tab_src, non_blocking=True)   # on the transfer stream (SM copy when ctrl_uva is on)
+    src_tab.record_stream(gather_stream)
+    keep.append(src_tab)
+    ready = torch.Event()
+    ready.record(stream)                  # model computation done (transfer stream's barrier) and the table landed
+    gather_stream.wait_event(ready)
+    rows = np.ascontiguousarray(dst_np[:n_blocks]).astype(np.int64)
+    n_chunks = (n_blocks + stage_blocks - 1) // stage_blocks
+    drained, copies = [], 0
+    for j in range(n_chunks):
+        b0, b1 = j * stage_blocks, min(n_blocks, (j + 1) * stage_blocks)
+        h = j % 2
+        if j >= 2:
+            gather_stream.wait_event(drained[j - 2])   # the DMA out of this half is done
+        nb = b1 - b0
+        with torch.cuda.stream(gather_stream):
+            _stage_gather_kernel[(P,)](stage64[h * half // 8:], src_tab, nb * n_layers, n_layers, n_blocks, b0,
+                                       page // 8, J=J, WORDS=1024, num_warps=W)
+        gathered = torch.Event()
+        gathered.record(gather_stream)
+        stream.wait_event(gathered)
+        s = base + h * half + np.arange(nb, dtype=np.int64) * row
+        d = rows[b0:b1].copy()
+        z = np.full(nb, row, dtype=np.int64)
+        m = _coalesce_descriptors(s, d, z, nb)
+        copies += m
+        st, dt_, zt = torch.from_numpy(s[:m]), torch.from_numpy(d[:m]), torch.from_numpy(z[:m])
+        keep.extend((st, dt_, zt))
+        ops.swap_blocks_batch(st, dt_, zt, is_src_access_order_any=False)
+        done = torch.Event()
+        done.record(stream)
+        drained.append(done)
+    end_event.record(stream)
+    return n_chunks, copies
+
+
+def _verify_store(transfer, n: int) -> tuple[int, int]:
+    """Compare n random page copies of a finished GPU->CPU store: GPU source bytes (cuMemcpyDtoH) against the CPU
+    destination. Debug only: a source block that the engine reused before this check reports a false mismatch."""
+    import ctypes
+    lib = ctypes.CDLL("libcuda.so.1")
+    lib.cuMemcpyDtoH_v2.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_size_t]
+    k = transfer.ops_raw or transfer.num_ops
+    rng = np.random.default_rng(transfer.job_id)
+    idx = rng.choice(k, size=min(n, k), replace=False)
+    src = transfer.batch_src[:k].numpy()
+    dst = transfer.batch_dst[:k].numpy()
+    sizes = transfer.batch_sizes[:k].numpy()
+    bad = 0
+    for i in idx:
+        size = int(sizes[i])
+        buf = ctypes.create_string_buffer(size)
+        rc = lib.cuMemcpyDtoH_v2(buf, int(src[i]), size)
+        if rc != 0 or buf.raw != ctypes.string_at(int(dst[i]), size):
+            bad += 1
+    return len(idx), bad
+
+
 def _staged_load(src_np: np.ndarray, dst_t: torch.Tensor, op_idx: int, n_blocks: int, plan, stream, scatter_stream,
                  end_event, stage_buf: torch.Tensor, stage_blocks: int, P: int, W: int, J: int, keep: list):
     """Enqueue a staged load (see above). src_np/dst_t hold the load's layer-major copy list (row bases are the
@@ -929,6 +1040,10 @@ class SingleDirectionOffloadingHandler:
         # 137 K1: "h" flag on ctrlstage = the scatter stream gets the highest priority (with P = 2 per SM, the
         # engine-free bundle's "burst" variant)
         self._stage_hp = False
+        # 243: "g" flag on ctrlstage = stores by gather-then-DMA (_staged_store); the store handler's own buffers
+        self._stage_gather = False
+        self._gather_stream = None
+        self._gather_warm: tuple | None = None
         self._sq = _StageQueue()
         self._sq_used = False
         self._sq_fallback = 0
@@ -1347,7 +1462,20 @@ class SingleDirectionOffloadingHandler:
         # the step being scheduled and cannot retract zeroing shipped in an
         # earlier step for a since-reallocated block; with async scheduling
         # nothing else orders that zeroing against this copy.
-        mode, val = self._mode() if not self.gpu_to_cpu else ("stock", 0)
+        if self.gpu_to_cpu:
+            # 243: stores stay stock except under "ctrlstage:...:g", where a store whose CPU rows hold each block's
+            # pages contiguously goes as gather-then-DMA (_staged_store); one that cannot counts as stage_fallback
+            store_gather = (op_idx > 0 and not layerwise and not _COALESCE and HAS_TRITON and self._pace_file is not None
+                            and self._mode()[0] == "stage" and self._stage_gather and self._stage_blocks > 0)
+            gplan = (_pitched_plan(all_src[:op_idx], all_dst[:op_idx], all_sizes[:op_idx], num_src_blocks)
+                     if store_gather else None)
+            if store_gather and not (gplan is not None and gplan[3] == gplan[1] and gplan[1] % 8 == 0):
+                store_gather = False
+                self._sq_fallback += 1
+            mode, val = "stock", 0
+        else:
+            store_gather, gplan = False, None
+            mode, val = self._mode()
         if not self.gpu_to_cpu and job_id in FREE_LOAD_JOBS:
             FREE_LOAD_JOBS.discard(job_id)
             mode, val = "free", 0   # aris 209 run3: this request is a GPU hit by the run's rule; no copy
@@ -1511,7 +1639,20 @@ class SingleDirectionOffloadingHandler:
                     and fn is self._swap_blocks_batch
                     else None
                 )
-                if (mode == "strata" and plan is not None and plan[2] == plan[1]
+                if store_gather:
+                    row = gplan[0] * gplan[1]
+                    dev = self.src_tensors[0].device
+                    if self._stage_buf is None or self._stage_buf.numel() < 2 * self._stage_blocks * row:
+                        torch.cuda.synchronize()   # earlier stores may still read the old buffer (control changed)
+                        self._stage_buf = torch.empty(2 * self._stage_blocks * row, dtype=torch.uint8, device=dev)
+                    if self._gather_stream is None:
+                        self._gather_stream = torch.cuda.Stream(device=dev)
+                    stage_keep = []
+                    n_half, n_dma = _staged_store(src, all_dst, op_idx, num_src_blocks, gplan, stream,
+                                                  self._gather_stream, end_event, self._stage_buf, self._stage_blocks,
+                                                  self._stage_P, self._stage_W, self._stage_J, stage_keep)
+                    pitched_path = "gather:%d:%d" % (n_half, n_dma)
+                elif (mode == "strata" and plan is not None and plan[2] == plan[1]
                         and _strata_load(all_src, all_dst, num_dst_blocks, plan, stream, self._strata_bq,
                                          self._strata_nw, strata_keep)):
                     pitched_path = "strata:%d:%d" % (self._strata_bq, self._strata_nw)
@@ -1760,6 +1901,7 @@ class SingleDirectionOffloadingHandler:
                 pass
         raw = getattr(self, "_pace_raw", str(self._pace_bytes))
         raw, _, xs = raw.partition("@x")
+        self._stage_gather = False   # 243: set by the ctrlstage "g" flag below
         self._split = int(xs) if xs.isdigit() and int(xs) > 1 else 1
         self._auto_on = raw.startswith("ctrlauto")
         try:
@@ -1795,6 +1937,7 @@ class SingleDirectionOffloadingHandler:
                 parts = [int(x) for x in fields]
                 self._stage_srpt = "s" in flags
                 self._stage_hp = "h" in flags
+                self._stage_gather = "g" in flags
                 if self._stage_srpt and not self.gpu_to_cpu:
                     self._start_bg()
                 self._stage_blocks = parts[0]
@@ -1804,6 +1947,10 @@ class SingleDirectionOffloadingHandler:
                 if not self.gpu_to_cpu and self._stage_warm != (self._stage_P, self._stage_W, self._stage_J):
                     _stage_warmup(self.dst_tensors[0].device, self._stage_P, self._stage_W, self._stage_J)
                     self._stage_warm = (self._stage_P, self._stage_W, self._stage_J)
+                if (self.gpu_to_cpu and self._stage_gather
+                        and self._gather_warm != (self._stage_P, self._stage_W, self._stage_J)):
+                    _gather_warmup(self.src_tensors[0].device, self._stage_P, self._stage_W, self._stage_J)
+                    self._gather_warm = (self._stage_P, self._stage_W, self._stage_J)
                 return "stage", self._stage_blocks
             if raw.startswith("strata:"):
                 # "strata:<blocks>[:<warps>]" bulk restore through Strata's kernel (133), SGLang default 2 x 32
@@ -2184,6 +2331,8 @@ class SingleDirectionOffloadingHandler:
                 _nvtx.mark(f"restore_complete_report J={transfer.job_id} B={_nvtx.cur_bid()} issue_B={transfer.bid}")
             if self._verify_n and not self.gpu_to_cpu:
                 self._verify_last = _verify_load(transfer, self._verify_n)
+            elif self._verify_n and self.gpu_to_cpu:
+                self._verify_last = _verify_store(transfer, self._verify_n)   # 243: stock and gathered stores
             ipc_times = None
             if transfer.path == "ipc":
                 # the loader process times the copy (the interprocess event has no timing)
